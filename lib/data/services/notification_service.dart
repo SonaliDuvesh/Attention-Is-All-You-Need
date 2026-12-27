@@ -1,4 +1,8 @@
+import 'dart:isolate';
+import 'dart:ui';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
@@ -11,8 +15,12 @@ typedef NotificationActionCallback = void Function(
   String? actionId,
 );
 
+const String _actionPortName = 'attention_notification_action_port';
+
 @pragma('vm:entry-point')
 Future<void> notificationTapBackground(NotificationResponse details) async {
+  WidgetsFlutterBinding.ensureInitialized();
+
   final sessionId = details.payload;
   final actionId = details.actionId;
   if (sessionId == null || sessionId.isEmpty) return;
@@ -24,16 +32,26 @@ Future<void> notificationTapBackground(NotificationResponse details) async {
     ),
   );
 
+  final base = sessionId.hashCode & 0x0FFFFFFF;
+  for (int i = 0; i < 16; i++) {
+    await plugin.cancel((base ^ (i * 31)) & 0x7FFFFFFF);
+  }
+  await plugin.cancel((base ^ (999 * 31)) & 0x7FFFFFFF);
+
+  final SendPort? mainPort =
+      IsolateNameServer.lookupPortByName(_actionPortName);
+  if (mainPort != null) {
+    mainPort.send(<String, String?>{
+      'sessionId': sessionId,
+      'actionId': actionId,
+    });
+    return;
+  }
+
   final db = DatabaseService();
   final active = await db.getActiveSessions();
   final session = active.where((s) => s.id == sessionId).firstOrNull;
   if (session == null) return;
-
-  final base = sessionId.hashCode & 0x0FFFFFFF;
-  for (int i = 0; i < session.stages.length + 2; i++) {
-    await plugin.cancel((base ^ (i * 31)) & 0x7FFFFFFF);
-  }
-  await plugin.cancel((base ^ (999 * 31)) & 0x7FFFFFFF);
 
   if (actionId == 'stop_alarm') {
     final completed = session.copyWith(
@@ -63,6 +81,7 @@ class NotificationService {
   final FlutterLocalNotificationsPlugin _plugin;
   bool _initialized = false;
   NotificationActionCallback? onAction;
+  ReceivePort? _actionReceivePort;
 
   static const String _stageChannelId = 'kitchen_stage_alerts';
   static const String _alarmChannelId = 'kitchen_alarm_alerts';
@@ -73,6 +92,23 @@ class NotificationService {
       _initialized = true;
       return;
     }
+
+    IsolateNameServer.removePortNameMapping(_actionPortName);
+    _actionReceivePort?.close();
+    _actionReceivePort = ReceivePort();
+    IsolateNameServer.registerPortWithName(
+      _actionReceivePort!.sendPort,
+      _actionPortName,
+    );
+    _actionReceivePort!.listen((dynamic message) {
+      if (message is Map) {
+        final sessionId = message['sessionId'] as String?;
+        final actionId = message['actionId'] as String?;
+        if (sessionId != null && sessionId.isNotEmpty) {
+          onAction?.call(sessionId, actionId);
+        }
+      }
+    });
 
     tz.initializeTimeZones();
 
@@ -89,6 +125,15 @@ class NotificationService {
       },
       onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
     );
+
+    final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+    if (launchDetails?.didNotificationLaunchApp == true) {
+      final response = launchDetails!.notificationResponse;
+      final payload = response?.payload;
+      if (payload != null && payload.isNotEmpty) {
+        onAction?.call(payload, response?.actionId);
+      }
+    }
 
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();

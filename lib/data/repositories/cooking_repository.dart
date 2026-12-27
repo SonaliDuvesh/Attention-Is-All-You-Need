@@ -147,6 +147,12 @@ class CookingRepository extends ChangeNotifier {
         volume: settings.alertVolume,
       );
     }
+    await _notifications.showImmediateAlert(
+      sessionId: session.id,
+      title: '${session.dishName} • ${completedStage.name}',
+      body: completedStage.notificationMessage,
+      isAlarm: false,
+    );
   }
 
   Future<void> _triggerAlert(
